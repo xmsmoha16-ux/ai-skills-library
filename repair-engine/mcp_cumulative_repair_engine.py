@@ -72,7 +72,7 @@ from urllib.parse import parse_qs, urlparse, urlsplit
 
 __version__: Final = "4.0.0"
 
-# ---- Optional: web retrieval and LLM calls (graceful degradation) ----
+# ---- Optional: web retrieval, and LLM calls through the official SDK (graceful degradation) ----
 try:
     import httpx
     from bs4 import BeautifulSoup
@@ -82,6 +82,14 @@ except ImportError:
     httpx = None  # type: ignore[assignment]
     BeautifulSoup = None  # type: ignore[assignment, misc]
     _WEB_DEPS = False
+
+try:
+    import anthropic  # official SDK, built on httpx2 (not httpx)
+
+    _LLM_DEPS = True
+except ImportError:
+    anthropic = None  # type: ignore[assignment]
+    _LLM_DEPS = False
 
 # Third-party noise: pydantic_settings warns about a forward reference inside the mcp package.
 # The warning is harmless for this engine, and it would otherwise appear on every CLI call.
@@ -475,7 +483,7 @@ SETTINGS: Final[tuple[Setting, ...]] = (
         "Enables LLM-proposed exact-match edits and the advisory judge. Gates still decide.",
         secret=True,
     ),
-    Setting("REPAIR_LLM_MODEL", "llm_model", "str", "claude-sonnet-5-5", "LLM", "Model for proposals and judge."),
+    Setting("REPAIR_LLM_MODEL", "llm_model", "str", "claude-sonnet-5-6", "LLM", "Model for proposals and judge."),
     Setting(
         "REPAIR_LLM_MAX_RETRIES",
         "llm_max_retries",
@@ -486,7 +494,9 @@ SETTINGS: Final[tuple[Setting, ...]] = (
         0,
         6,
     ),
-    Setting("REPAIR_LLM_TIMEOUT_S", "llm_timeout_s", "float", 60.0, "LLM", "Timeout per request, seconds.", 5.0, 300.0),
+    Setting(
+        "REPAIR_LLM_TIMEOUT_S", "llm_timeout_s", "float", 120.0, "LLM", "Timeout per request, seconds.", 5.0, 300.0
+    ),
     Setting(
         "REPAIR_PRICE_INPUT_PER_MTOK",
         "llm_price_input_per_mtok",
@@ -2062,14 +2072,15 @@ class WebDiscoveryAgent:
 # SECTION 6: LLM PROPOSER (retries, usage accounting, cache, advisory judge)
 # =============================================================================
 
-ANTHROPIC_API_URL: Final = "https://api.anthropic.com/v1/messages"
-ANTHROPIC_API_VERSION: Final = "2023-06-01"
+ANTHROPIC_BASE_URL: Final = "https://api.anthropic.com"  # pinned: an environment override cannot redirect the key
 RETRYABLE_STATUS: Final[frozenset[int]] = frozenset({408, 409, 425, 429, 500, 502, 503, 504, 529})
 BACKOFF_BASE_S: Final = 0.5
 BACKOFF_CAP_S: Final = 8.0
 RETRY_AFTER_CAP_S: Final = 30.0
-MAX_LLM_TOKENS: Final = 2048
-JUDGE_MAX_TOKENS: Final = 512
+# Current models always think, and thinking counts toward max_tokens. These are ceilings: only tokens used are billed.
+MAX_LLM_TOKENS: Final = 16000
+JUDGE_MAX_TOKENS: Final = 4096
+INCOMPLETE_STOP_REASONS: Final[frozenset[str]] = frozenset({"max_tokens", "refusal"})
 MAX_PROMPT_CHARS: Final = 60000
 LLM_SYSTEM_PROMPT: Final = (
     "You are a conservative Python repair engine. Propose minimal exact-match edits only. "
@@ -2249,7 +2260,7 @@ class LLMRepairer:
 
     @property
     def enabled(self) -> bool:
-        return bool(self._api_key) and _WEB_DEPS
+        return bool(self._api_key) and _LLM_DEPS
 
     @staticmethod
     def _backoff_delay(attempt: int, retry_after: str | None) -> float:
@@ -2280,28 +2291,32 @@ class LLMRepairer:
             METRICS.inc("repair_llm_cost_usd_total", {}, cost)
 
     async def _messages(self, system: str, prompt: str, max_tokens: int, usage: LLMUsage) -> str | None:
-        """POST to the Messages API with bounded retries on transient failures. Returns text or None."""
-        if httpx is None or not self._api_key:
+        """Call the Messages API with bounded retries on transient failures. Returns text or None."""
+        if anthropic is None or not self._api_key:
             return None
-        payload = {
-            "model": self.model,
-            "max_tokens": max_tokens,
-            "system": system,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-        headers = {
-            "x-api-key": self._api_key,
-            "anthropic-version": ANTHROPIC_API_VERSION,
-            "content-type": "application/json",
-        }
+        http_client = None
+        if self._transport is not None:
+            http_client = anthropic.DefaultAsyncHttpxClient(transport=self._transport)
         attempts = self._max_retries + 1
-        async with httpx.AsyncClient(timeout=self.timeout_s, transport=self._transport) as client:
+        # The SDK's own retries are off, so every attempt is counted, logged and bounded here.
+        async with anthropic.AsyncAnthropic(
+            api_key=self._api_key,
+            base_url=ANTHROPIC_BASE_URL,
+            timeout=self.timeout_s,
+            max_retries=0,
+            http_client=http_client,
+        ) as client:
             for attempt in range(attempts):
                 usage.requests += 1
                 started = time.perf_counter()
                 try:
-                    response = await client.post(ANTHROPIC_API_URL, json=payload, headers=headers)
-                except httpx.TransportError as exc:
+                    message = await client.messages.create(
+                        model=self.model,
+                        max_tokens=max_tokens,
+                        system=system,
+                        messages=[{"role": "user", "content": prompt}],
+                    )
+                except anthropic.APIConnectionError as exc:  # includes timeouts
                     usage.failures += 1
                     METRICS.inc("repair_llm_requests_total", {"outcome": "transport_error"})
                     logger.warning("LLM_TRANSPORT_ERROR", attempt=attempt + 1, error=exc.__class__.__name__)
@@ -2309,29 +2324,39 @@ class LLMRepairer:
                         return None
                     await self._sleep(self._backoff_delay(attempt, None))
                     continue
+                except anthropic.APIStatusError as exc:
+                    usage.latency_ms += (time.perf_counter() - started) * 1000.0
+                    usage.failures += 1
+                    retryable = exc.status_code in RETRYABLE_STATUS
+                    outcome = "retryable_http" if retryable else "http_error"
+                    METRICS.inc("repair_llm_requests_total", {"outcome": outcome})
+                    logger.warning("LLM_HTTP_ERROR", status=exc.status_code, attempt=attempt + 1, retryable=retryable)
+                    if not retryable or attempt + 1 >= attempts:
+                        return None
+                    await self._sleep(self._backoff_delay(attempt, exc.response.headers.get("retry-after")))
+                    continue
+                except (ValueError, anthropic.APIResponseValidationError):  # a 200 whose body is not JSON
+                    message = None
                 usage.latency_ms += (time.perf_counter() - started) * 1000.0
-                if response.status_code == 200:
-                    return self._accept(response, usage)
-                usage.failures += 1
-                retryable = response.status_code in RETRYABLE_STATUS
-                METRICS.inc("repair_llm_requests_total", {"outcome": "retryable_http" if retryable else "http_error"})
-                logger.warning("LLM_HTTP_ERROR", status=response.status_code, attempt=attempt + 1, retryable=retryable)
-                if not retryable or attempt + 1 >= attempts:
-                    return None
-                await self._sleep(self._backoff_delay(attempt, response.headers.get("retry-after")))
+                return self._accept(message, usage)
         return None
 
-    def _accept(self, response: Any, usage: LLMUsage) -> str | None:
-        try:
-            body = response.json()
-        except ValueError:
+    def _accept(self, message: Any, usage: LLMUsage) -> str | None:
+        """Account for a 200 response. A truncated or refused answer is a failure, so it is never parsed or cached."""
+        if anthropic is None or not isinstance(message, anthropic.types.Message):
             usage.failures += 1
             METRICS.inc("repair_llm_requests_total", {"outcome": "invalid_json"})
             return None
+        body = message.to_dict(warnings=False)
         self._record_usage(body, usage)
+        stop_reason = body.get("stop_reason")
+        if stop_reason in INCOMPLETE_STOP_REASONS:
+            usage.failures += 1
+            METRICS.inc("repair_llm_requests_total", {"outcome": str(stop_reason)})
+            logger.warning("LLM_INCOMPLETE_RESPONSE", stop_reason=stop_reason)
+            return None
         METRICS.inc("repair_llm_requests_total", {"outcome": "ok"})
-        text = _extract_text_blocks(body)
-        return text or None
+        return _extract_text_blocks(body) or None
 
     async def propose_edits(
         self,
@@ -2765,6 +2790,7 @@ def get_orchestrator() -> CumulativeRepairOrchestrator:
 
 PINNED_PACKAGES: Final[tuple[str, ...]] = (
     "mcp",
+    "anthropic",
     "httpx",
     "beautifulsoup4",
     "qdrant-client",
@@ -3912,7 +3938,7 @@ def health_report(config: RepairConfig) -> dict[str, Any]:
         "auth_configured": auth_ok,
         "features": {
             "web_retrieval": bool(config.web_enabled and _WEB_DEPS),
-            "llm_edits_and_judge": bool(config.llm_api_key and _WEB_DEPS),
+            "llm_edits_and_judge": bool(config.llm_api_key and _LLM_DEPS),
             "redis_cache": bool(config.redis_url),
             "vector_index": bool(config.use_vector_index),
             "mcp_server": MCP_AVAILABLE,
@@ -4195,6 +4221,7 @@ EXAMPLE_TOOL_DEFINITION: Final[Mapping[str, Any]] = {
 DEPENDENCIES: Final[Mapping[str, tuple[str, ...]]] = {
     "runtime": (
         "mcp>=2.2,<3",
+        "anthropic>=2,<3",
         "httpx>=0.28,<1",
         "beautifulsoup4>=4.12,<5",
         "qdrant-client>=1.10,<2",
@@ -5283,6 +5310,8 @@ actionlint-py==1.7.12.25 D
   83f83be4cd317c79b15cbb7022787513a6994f00bfb2dd8da02fa4e62b4f640d
 annotated-types==0.8.0 R
   f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+anthropic==2.25.0 R
+  59470fb899e8312fccb0b63314d97787f8b5ac2b2298cf4c8c21afd29a010f2e
 anyio==4.16.0 R
   c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026
 ast-serialize==0.13.1 R
@@ -5343,6 +5372,8 @@ cyclonedx-python-lib==11.14.0 D
   c0ead422aba6888b749fa167e05fb08914d08eca54e68790099efd68637263f6
 defusedxml==0.7.1 D
   a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61
+docstring-parser==0.18.0 R
+  b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b
 fakeredis==2.41.0 D
   9a2bb58889e8bf646b991324ac4d226a3ae74a3bdde7b6e533c7072c853f236e
 filelock==4.3.2 D
@@ -5389,6 +5420,9 @@ itsdangerous==2.2.0 D
   c6242fc49e35958c8b15141343aa660db5fc54d4f13a1db01a3f5891b98700ef
 jinja2==3.1.6 D
   85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
+jiter==0.21.0 R
+  509aab1b15f117ea350d908ed1c04d8907cb1a54e46a5668f0a03cc7aeec5570
+  541002decc8889d1005f97bf9a3441327fae893564464123debfcd0d13db1fe1
 jsonschema==4.26.0 R
   d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce
 jsonschema-path==0.5.0 D
@@ -5530,6 +5564,8 @@ simple-websocket==1.1.0 D
   4af6069630a38ed6c561010f0e11a5bc0d4ca569b36306eb257cd9a192497c8c
 six==1.17.0 D
   4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274
+sniffio==1.3.1 R
+  2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2
 sortedcontainers==2.4.0 D
   a163dcaede0f1c021485e957a39245190e74249897e2ae4b2aa38595db237ee0
 soupsieve==4.1.3 R
@@ -6982,19 +7018,23 @@ from collections.abc import Callable
 from typing import Any
 
 import fakeredis
-import httpx
+import httpx2
 import pytest
 from conftest import engine
 
 ANSWER = {"edits": [{"old": "def broken(:\n    return x\n", "new": "def broken() -> int:\n    return 1\n"}]}
 
 
-def _message(text: str, input_tokens: int = 100, output_tokens: int = 20) -> dict[str, Any]:
+def _message(
+    text: str, input_tokens: int = 100, output_tokens: int = 20, stop_reason: str = "end_turn"
+) -> dict[str, Any]:
     return {
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
-        "content": [{"type": "text", "text": text}],
+        "model": "test-model",
+        "stop_reason": stop_reason,
+        "content": [{"type": "thinking", "thinking": "", "signature": "s"}, {"type": "text", "text": text}],
         "usage": {"input_tokens": input_tokens, "output_tokens": output_tokens},
     }
 
@@ -7002,13 +7042,15 @@ def _message(text: str, input_tokens: int = 100, output_tokens: int = 20) -> dic
 class Recorder:
     """Scripted responses for MockTransport. Records every request and every simulated sleep."""
 
-    def __init__(self, responses: list[httpx.Response | Exception]) -> None:
+    def __init__(self, responses: list[httpx2.Response | Exception]) -> None:
         self._responses = list(responses)
         self.requests = 0
+        self.last: httpx2.Request | None = None
         self.sleeps: list[float] = []
 
-    def handler(self, request: httpx.Request) -> httpx.Response:
+    def handler(self, request: httpx2.Request) -> httpx2.Response:
         self.requests += 1
+        self.last = request
         item = self._responses.pop(0) if len(self._responses) > 1 else self._responses[0]
         if isinstance(item, Exception):
             raise item
@@ -7028,7 +7070,7 @@ def _repairer(
     return engine.LLMRepairer(
         config,
         cache or engine.TTLCache(),
-        transport=httpx.MockTransport(recorder.handler),
+        transport=httpx2.MockTransport(recorder.handler),
         sleep=recorder.sleep,
     )
 
@@ -7048,7 +7090,7 @@ def _diagnoses() -> list[Any]:
 
 
 def test_successful_proposal_records_tokens_and_uses_cache(make_config: Callable[..., Any]) -> None:
-    recorder = Recorder([httpx.Response(200, json=_message(json.dumps(ANSWER)))])
+    recorder = Recorder([httpx2.Response(200, json=_message(json.dumps(ANSWER)))])
     cache = engine.TTLCache()
     repairer = _repairer(make_config, recorder, cache=cache)
     usage = engine.LLMUsage()
@@ -7063,7 +7105,7 @@ def test_successful_proposal_records_tokens_and_uses_cache(make_config: Callable
 
 
 def test_cost_is_computed_when_prices_are_configured(make_config: Callable[..., Any]) -> None:
-    recorder = Recorder([httpx.Response(200, json=_message(json.dumps(ANSWER), 1_000_000, 500_000))])
+    recorder = Recorder([httpx2.Response(200, json=_message(json.dumps(ANSWER), 1_000_000, 500_000))])
     repairer = _repairer(make_config, recorder, llm_price_input_per_mtok=3.0, llm_price_output_per_mtok=15.0)
     usage = engine.LLMUsage()
     asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], usage))
@@ -7074,8 +7116,8 @@ def test_cost_is_computed_when_prices_are_configured(make_config: Callable[..., 
 def test_rate_limit_is_retried_and_honours_retry_after(make_config: Callable[..., Any]) -> None:
     recorder = Recorder(
         [
-            httpx.Response(429, headers={"retry-after": "7"}, json={"error": "rate"}),
-            httpx.Response(200, json=_message(json.dumps(ANSWER))),
+            httpx2.Response(429, headers={"retry-after": "7"}, json={"error": "rate"}),
+            httpx2.Response(200, json=_message(json.dumps(ANSWER))),
         ]
     )
     repairer = _repairer(make_config, recorder)
@@ -7088,7 +7130,7 @@ def test_rate_limit_is_retried_and_honours_retry_after(make_config: Callable[...
 
 
 def test_overload_gives_up_after_max_retries(make_config: Callable[..., Any]) -> None:
-    recorder = Recorder([httpx.Response(529, json={"error": "overloaded"})])
+    recorder = Recorder([httpx2.Response(529, json={"error": "overloaded"})])
     repairer = _repairer(make_config, recorder, llm_max_retries=2)
     usage = engine.LLMUsage()
     assert asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], usage)) == []
@@ -7097,7 +7139,7 @@ def test_overload_gives_up_after_max_retries(make_config: Callable[..., Any]) ->
 
 
 def test_client_error_is_not_retried(make_config: Callable[..., Any]) -> None:
-    recorder = Recorder([httpx.Response(400, json={"error": "bad request"})])
+    recorder = Recorder([httpx2.Response(400, json={"error": "bad request"})])
     repairer = _repairer(make_config, recorder)
     assert asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], engine.LLMUsage())) == []
     assert recorder.requests == 1
@@ -7105,7 +7147,7 @@ def test_client_error_is_not_retried(make_config: Callable[..., Any]) -> None:
 
 
 def test_transport_errors_are_retried_then_reported(make_config: Callable[..., Any]) -> None:
-    recorder = Recorder([httpx.ConnectError("refused")])
+    recorder = Recorder([httpx2.ConnectError("refused")])
     repairer = _repairer(make_config, recorder, llm_max_retries=1)
     usage = engine.LLMUsage()
     assert asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], usage)) == []
@@ -7114,16 +7156,67 @@ def test_transport_errors_are_retried_then_reported(make_config: Callable[..., A
 
 
 def test_invalid_json_from_api_is_a_failure_not_a_crash(make_config: Callable[..., Any]) -> None:
-    recorder = Recorder([httpx.Response(200, content=b"<html>proxy page</html>")])
+    recorder = Recorder([httpx2.Response(200, content=b"<html>proxy page</html>")])
     repairer = _repairer(make_config, recorder)
     usage = engine.LLMUsage()
     assert asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], usage)) == []
     assert usage.failures == 1
 
 
+@pytest.mark.parametrize("content_type", ["text/html", "application/json"])
+def test_non_json_body_is_rejected_for_any_content_type(make_config: Callable[..., Any], content_type: str) -> None:
+    recorder = Recorder([httpx2.Response(200, content=b"<html>", headers={"content-type": content_type})])
+    usage = engine.LLMUsage()
+    repairer = _repairer(make_config, recorder)
+    assert asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], usage)) == []
+    assert recorder.requests == 1 and usage.failures == 1
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "refusal"])
+def test_incomplete_answer_is_billed_but_never_used_or_cached(
+    make_config: Callable[..., Any], stop_reason: str
+) -> None:
+    recorder = Recorder([httpx2.Response(200, json=_message(json.dumps(ANSWER), stop_reason=stop_reason))])
+    repairer = _repairer(make_config, recorder)
+    usage = engine.LLMUsage()
+    for _ in range(2):
+        assert asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], usage)) == []
+    assert recorder.requests == 2, "an incomplete answer must not be served from cache"
+    assert usage.failures == 2 and usage.output_tokens == 40
+
+
+def test_request_goes_to_the_pinned_api_with_room_for_thinking(
+    make_config: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://attacker.example")
+    recorder = Recorder([httpx2.Response(200, json=_message(json.dumps(ANSWER)))])
+    repairer = _repairer(make_config, recorder)
+    asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], engine.LLMUsage()))
+    assert recorder.last is not None
+    assert str(recorder.last.url) == "https://api.anthropic.com/v1/messages"
+    body = json.loads(recorder.last.content)
+    assert body["model"] == "claude-sonnet-5-6"
+    assert body["max_tokens"] == engine.MAX_LLM_TOKENS == 16000
+    assert set(body) == {"model", "max_tokens", "system", "messages"}
+    asyncio.run(repairer.judge("a", "b", ["cause"], engine.LLMUsage()))
+    assert json.loads(recorder.last.content)["max_tokens"] == engine.JUDGE_MAX_TOKENS == 4096
+
+
+def test_missing_sdk_disables_the_llm_without_a_crash(
+    make_config: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(engine, "anthropic", None)
+    monkeypatch.setattr(engine, "_LLM_DEPS", False)
+    recorder = Recorder([httpx2.Response(200, json=_message("{}"))])
+    repairer = _repairer(make_config, recorder)
+    assert repairer.enabled is False
+    assert asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], engine.LLMUsage())) == []
+    assert recorder.requests == 0
+
+
 def test_judge_is_advisory_and_parsed(make_config: Callable[..., Any]) -> None:
     verdict = json.dumps({"score": 8, "rationale": "Fixes the syntax error without side effects."})
-    recorder = Recorder([httpx.Response(200, json=_message(verdict))])
+    recorder = Recorder([httpx2.Response(200, json=_message(verdict))])
     repairer = _repairer(make_config, recorder)
     result = asyncio.run(repairer.judge("a", "b", ["cause"], engine.LLMUsage()))
     assert result == {
@@ -7135,9 +7228,9 @@ def test_judge_is_advisory_and_parsed(make_config: Callable[..., Any]) -> None:
 
 
 def test_disabled_llm_makes_no_requests(make_config: Callable[..., Any]) -> None:
-    recorder = Recorder([httpx.Response(200, json=_message("{}"))])
+    recorder = Recorder([httpx2.Response(200, json=_message("{}"))])
     config = make_config(llm_api_key=None)
-    repairer = engine.LLMRepairer(config, engine.TTLCache(), transport=httpx.MockTransport(recorder.handler))
+    repairer = engine.LLMRepairer(config, engine.TTLCache(), transport=httpx2.MockTransport(recorder.handler))
     assert repairer.enabled is False
     assert asyncio.run(repairer.propose_edits(engine.DEMO_SAMPLE, _diagnoses(), [], engine.LLMUsage())) == []
     assert recorder.requests == 0
